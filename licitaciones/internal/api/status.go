@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/ionindustry/cerebro101/licitaciones/internal/storage/pg"
 )
 
 // Umbrales del estado del motor (contrato: EstadoMotor.umbrales); de momento fijos.
@@ -31,7 +33,7 @@ type estadoFuente struct {
 	UltimaIngestaCorrecta *time.Time `json:"ultima_ingesta_correcta"`
 	AntiguedadS           *int64     `json:"antiguedad_s"`
 	ObjetivoFrescuraS     int64      `json:"objetivo_frescura_s"`
-	Documentos            int        `json:"expedientes"`
+	Documentos            *int       `json:"expedientes"`               // null si aún no se han contado (recién arrancada la API)
 	AlDia                 bool       `json:"al_dia"`                    // false: el ingestor se está poniendo al día de días atrasados (tras una parada)
 	UltimaPublicacion     *time.Time `json:"ultima_publicacion_fuente"` // último cambio de la cabecera según la fuente; null si no lo dice
 	SinPublicarS          *int64     `json:"sin_publicar_s"`            // segundos desde ultima_publicacion_fuente
@@ -88,7 +90,11 @@ func (s *Server) estado(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, f := range fs {
-			ef := estadoFuente{Fuente: fuenteExterna(f.Fuente), Estado: "ok", UltimaIngestaCorrecta: f.UltimaOK, ObjetivoFrescuraS: int64(frescuraObjetivo.Seconds()), Documentos: f.Expediente, AlDia: f.AlDia}
+			ef := estadoFuente{Fuente: fuenteExterna(f.Fuente), Estado: "ok", UltimaIngestaCorrecta: f.UltimaOK, ObjetivoFrescuraS: int64(frescuraObjetivo.Seconds()), AlDia: f.AlDia}
+			if f.Expediente != pg.SinContar {
+				n := f.Expediente
+				ef.Documentos = &n
+			}
 			if f.UltimaOK == nil {
 				ef.Estado = "degradado"
 				motivos = append(motivos, motivo{Componente: ef.Fuente, Codigo: "fuente_sin_ingesta", Severidad: "degradado", Mensaje: "La fuente no tiene todavía una ingesta completa."})

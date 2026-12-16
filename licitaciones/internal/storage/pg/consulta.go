@@ -276,25 +276,33 @@ func (s *Store) Expediente(ctx context.Context, id string) (Fila, error) {
 type EstadoFuente struct {
 	Fuente     string
 	UltimaOK   *time.Time // nil si la última ejecución no terminó o nunca hubo una
-	Expediente int        // expedientes proyectados de la fuente (recuento de hace como mucho ttlConteos)
+	Expediente int        // expedientes proyectados de la fuente (recuento de hace como mucho ttlConteos); SinContar si aún no hay recuento
 	AlDia      bool       // las páginas ingeridas forman una cadena sin huecos desde la cabecera; false = poniéndose al día tras una parada
 	// UltimaPublicacion es cuándo cambió por última vez la cabecera de la fuente según la propia fuente (su Last-Modified). nil si la fuente no lo
 	// envía o no se entiende. Distingue «el motor no ingiere» (UltimaOK vieja) de «la fuente no publica» (UltimaOK reciente y esto viejo).
 	UltimaPublicacion *time.Time
 }
 
-// ttlConteos: cada cuánto se recuentan los expedientes por fuente. Contar 1,2 M de filas cuesta 0,4-1,6 s y el panel consulta el estado cada
-// pocos segundos; el recuento es informativo, el estado (ingesta y publicación) se lee siempre al momento.
+// ttlConteos: cada cuánto se recuentan los expedientes por fuente. Contar 1,2 M de filas cuesta de 0,4 a 10 s (según lo que la base tenga en memoria)
+// y el panel consulta el estado cada pocos segundos; el recuento es informativo, el estado (ingesta y publicación) se lee siempre al momento.
 const ttlConteos = 5 * time.Minute
 
 // tiempoRecuento: lo más que puede tardar un recuento en segundo plano antes de abandonarse (se reintenta en la siguiente consulta).
-const tiempoRecuento = 30 * time.Second
+const tiempoRecuento = time.Minute
+
+// esperaPrimerRecuento: lo más que una consulta espera al recuento cuando aún no hay ninguno (recién arrancada la API). Pasado esto responde sin
+// él (Expediente = SinContar) en vez de arriesgarse a que el Cerebro, que espera 10 s, dé el motor por caído.
+const esperaPrimerRecuento = 3 * time.Second
+
+// SinContar es el Expediente de una fuente cuyos expedientes aún no se han contado.
+const SinContar = -1
 
 type cacheConteos struct {
-	mu          sync.Mutex // protege los tres campos; nunca se tiene tomado mientras se consulta la base
+	mu          sync.Mutex // protege los campos; nunca se tiene tomado mientras se consulta la base
 	en          time.Time
 	n           map[string]int // no se modifica una vez publicado: se sustituye entero
 	refrescando bool           // hay un recuento en segundo plano en marcha: no se lanza otro
+	listo       chan struct{}  // se cierra al acabar el recuento en marcha
 }
 
 // Fuentes devuelve el estado de las fuentes conocidas: las que tienen punto de control o expedientes.
@@ -332,67 +340,80 @@ ORDER BY f.fuente`)
 	if len(out) == 0 {
 		return out, nil
 	}
-	n, err := s.contar(ctx, out)
-	if err != nil {
-		return nil, err
-	}
+	n := s.contar(ctx, out)
 	for i := range out {
-		out[i].Expediente = n[out[i].Fuente]
+		k, ok := n[out[i].Fuente]
+		if !ok {
+			k = SinContar
+		}
+		out[i].Expediente = k
 	}
 	return out, nil
 }
 
-// contar devuelve los expedientes de cada fuente sin hacer esperar a la consulta: si hay un recuento guardado lo devuelve al momento y, si tiene
-// más de ttlConteos, lanza uno nuevo en segundo plano (stale-while-revalidate). Solo cuenta en línea la primera vez o si aparece una fuente nueva.
-func (s *Store) contar(ctx context.Context, fs []EstadoFuente) (map[string]int, error) {
+// contar devuelve los expedientes de cada fuente sin hacer esperar a la consulta (stale-while-revalidate): con un recuento guardado lo devuelve
+// al momento y, si tiene más de ttlConteos, lanza otro en segundo plano. Sin recuento (o con una fuente nueva) lanza uno y lo espera como mucho
+// esperaPrimerRecuento; si no llega, devuelve lo que haya (las fuentes que falten saldrán SinContar). Nunca falla: el recuento es informativo.
+func (s *Store) contar(ctx context.Context, fs []EstadoFuente) map[string]int {
 	nombres := make([]string, len(fs))
 	for i, f := range fs {
 		nombres[i] = f.Fuente
 	}
 	c := s.conteos
 	c.mu.Lock()
-	completo := c.n != nil
+	n := c.n
+	completo := n != nil
 	for _, f := range nombres {
-		if _, ok := c.n[f]; !ok {
+		if _, ok := n[f]; !ok {
 			completo = false
 		}
 	}
 	if completo {
-		n := c.n
 		if time.Since(c.en) >= ttlConteos && !c.refrescando {
-			c.refrescando = true
-			go s.recontar(nombres)
+			s.lanzarRecuento(nombres)
 		}
 		c.mu.Unlock()
-		return n, nil
+		return n
 	}
+	if !c.refrescando {
+		s.lanzarRecuento(nombres)
+	}
+	listo := c.listo
 	c.mu.Unlock()
-	n, err := s.consultarConteos(ctx, nombres) // en línea y respetando la cancelación de la petición
-	if err != nil {
-		return nil, err
+	espera := time.NewTimer(esperaPrimerRecuento)
+	defer espera.Stop()
+	select {
+	case <-listo:
+	case <-espera.C:
+	case <-ctx.Done():
 	}
-	s.guardarConteos(n)
-	return n, nil
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }
 
-func (s *Store) recontar(nombres []string) {
-	ctx, cancel := context.WithTimeout(context.Background(), tiempoRecuento)
-	defer cancel()
-	n, err := s.consultarConteos(ctx, nombres)
+// lanzarRecuento cuenta en segundo plano y guarda el resultado; con error se queda el recuento anterior. Se llama con c.mu tomado.
+func (s *Store) lanzarRecuento(nombres []string) {
 	c := s.conteos
-	c.mu.Lock()
-	c.refrescando = false
-	c.mu.Unlock()
-	if err == nil { // con error se queda el recuento anterior y se reintenta en la siguiente consulta
-		s.guardarConteos(n)
-	}
+	listo := make(chan struct{})
+	c.refrescando, c.listo = true, listo
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tiempoRecuento)
+		defer cancel()
+		n, err := s.consultarConteos(ctx, nombres)
+		c.mu.Lock()
+		if err == nil {
+			c.n, c.en = n, time.Now()
+		}
+		c.refrescando = false
+		close(listo)
+		c.mu.Unlock()
+	}()
 }
 
-func (s *Store) guardarConteos(n map[string]int) {
-	c := s.conteos
-	c.mu.Lock()
-	c.n, c.en = n, time.Now()
-	c.mu.Unlock()
+// Precalentar cuenta los expedientes al arrancar, para que la primera consulta del estado no tenga que esperar. No bloquea.
+func (s *Store) Precalentar(ctx context.Context) {
+	go func() { _, _ = s.Fuentes(ctx) }() // si la base no responde, ya lo dirá /ops/status cuando alguien pregunte
 }
 
 func (s *Store) consultarConteos(ctx context.Context, nombres []string) (map[string]int, error) {
