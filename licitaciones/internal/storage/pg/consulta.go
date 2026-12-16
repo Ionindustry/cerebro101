@@ -370,13 +370,13 @@ func (s *Store) contar(ctx context.Context, fs []EstadoFuente) map[string]int {
 	}
 	if completo {
 		if time.Since(c.en) >= ttlConteos && !c.refrescando {
-			s.lanzarRecuento(nombres)
+			s.lanzarRecuento(ctx, nombres)
 		}
 		c.mu.Unlock()
 		return n
 	}
 	if !c.refrescando {
-		s.lanzarRecuento(nombres)
+		s.lanzarRecuento(ctx, nombres)
 	}
 	listo := c.listo
 	c.mu.Unlock()
@@ -393,12 +393,13 @@ func (s *Store) contar(ctx context.Context, fs []EstadoFuente) map[string]int {
 }
 
 // lanzarRecuento cuenta en segundo plano y guarda el resultado; con error se queda el recuento anterior. Se llama con c.mu tomado.
-func (s *Store) lanzarRecuento(nombres []string) {
+// El recuento hereda los valores de ctx pero no su cancelación: debe acabar aunque la petición que lo lanzó ya haya respondido.
+func (s *Store) lanzarRecuento(ctx context.Context, nombres []string) {
 	c := s.conteos
 	listo := make(chan struct{})
 	c.refrescando, c.listo = true, listo
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), tiempoRecuento)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tiempoRecuento)
 		defer cancel()
 		n, err := s.consultarConteos(ctx, nombres)
 		c.mu.Lock()
