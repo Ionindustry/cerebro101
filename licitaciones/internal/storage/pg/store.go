@@ -18,7 +18,8 @@ const uniqueViolation = "23505"
 
 // Store es el estado de la ingesta en PostgreSQL. Cumple ingest.State.
 type Store struct {
-	pool *pgxpool.Pool
+	pool    *pgxpool.Pool
+	conteos *cacheConteos // recuento de expedientes por fuente para /ops/status (ver Fuentes)
 }
 
 var _ ingest.State = (*Store)(nil)
@@ -47,7 +48,7 @@ func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 }
 
 // New crea el almacén sobre un pool ya abierto (y con las migraciones aplicadas: ver Migrate).
-func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
+func New(pool *pgxpool.Pool) *Store { return &Store{pool: pool, conteos: &cacheConteos{}} }
 
 // Observe aplica ingest.Decide en una sola transacción: la vista del expediente y el evento del outbox se escriben juntos o no se escribe nada.
 // Dos escritores simultáneos sobre el mismo expediente nuevo se serializan: el que pierde la carrera repite y lo ve ya existente.

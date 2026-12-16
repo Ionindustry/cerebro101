@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -274,17 +276,38 @@ func (s *Store) Expediente(ctx context.Context, id string) (Fila, error) {
 type EstadoFuente struct {
 	Fuente     string
 	UltimaOK   *time.Time // nil si la última ejecución no terminó o nunca hubo una
-	Expediente int        // expedientes proyectados de la fuente
+	Expediente int        // expedientes proyectados de la fuente (recuento de hace como mucho ttlConteos)
 	AlDia      bool       // las páginas ingeridas forman una cadena sin huecos desde la cabecera; false = poniéndose al día tras una parada
+	// UltimaPublicacion es cuándo cambió por última vez la cabecera de la fuente según la propia fuente (su Last-Modified). nil si la fuente no lo
+	// envía o no se entiende. Distingue «el motor no ingiere» (UltimaOK vieja) de «la fuente no publica» (UltimaOK reciente y esto viejo).
+	UltimaPublicacion *time.Time
+}
+
+// ttlConteos: cada cuánto se recuentan los expedientes por fuente. Contar 1,2 M de filas cuesta 0,4-1,6 s y el panel consulta el estado cada
+// pocos segundos; el recuento es informativo, el estado (ingesta y publicación) se lee siempre al momento.
+const ttlConteos = 5 * time.Minute
+
+// tiempoRecuento: lo más que puede tardar un recuento en segundo plano antes de abandonarse (se reintenta en la siguiente consulta).
+const tiempoRecuento = 30 * time.Second
+
+type cacheConteos struct {
+	mu          sync.Mutex // protege los tres campos; nunca se tiene tomado mientras se consulta la base
+	en          time.Time
+	n           map[string]int // no se modifica una vez publicado: se sustituye entero
+	refrescando bool           // hay un recuento en segundo plano en marcha: no se lanza otro
 }
 
 // Fuentes devuelve el estado de las fuentes conocidas: las que tienen punto de control o expedientes.
 func (s *Store) Fuentes(ctx context.Context) ([]EstadoFuente, error) {
+	// Las fuentes de expedientes salen del índice (fuente, id_origen) saltando de una a la siguiente: unas pocas lecturas, no la tabla entera.
 	rows, err := s.pool.Query(ctx, `
-SELECT f.fuente, CASE WHEN p.ultima_ejecucion > '2000-01-01' THEN p.ultima_ejecucion END, coalesce(c.n, 0), coalesce(p.al_dia, true)
-FROM (SELECT fuente FROM puntos_control UNION SELECT fuente FROM expedientes) f
-LEFT JOIN puntos_control p ON p.fuente = f.fuente
-LEFT JOIN (SELECT fuente, count(*) AS n FROM expedientes GROUP BY fuente) c ON c.fuente = f.fuente
+WITH RECURSIVE fe AS (
+	(SELECT fuente FROM expedientes ORDER BY fuente LIMIT 1)
+	UNION ALL
+	SELECT (SELECT e.fuente FROM expedientes e WHERE e.fuente > fe.fuente ORDER BY e.fuente LIMIT 1) FROM fe WHERE fe.fuente IS NOT NULL
+), f AS (SELECT fuente FROM puntos_control UNION SELECT fuente FROM fe WHERE fuente IS NOT NULL)
+SELECT f.fuente, CASE WHEN p.ultima_ejecucion > '2000-01-01' THEN p.ultima_ejecucion END, coalesce(p.al_dia, true), coalesce(p.last_modified, '')
+FROM f LEFT JOIN puntos_control p ON p.fuente = f.fuente
 ORDER BY f.fuente`)
 	if err != nil {
 		return nil, fmt.Errorf("pg: leer las fuentes: %w", err)
@@ -293,12 +316,104 @@ ORDER BY f.fuente`)
 	var out []EstadoFuente
 	for rows.Next() {
 		var e EstadoFuente
-		if err := rows.Scan(&e.Fuente, &e.UltimaOK, &e.Expediente, &e.AlDia); err != nil {
+		var lm string
+		if err := rows.Scan(&e.Fuente, &e.UltimaOK, &e.AlDia, &lm); err != nil {
 			return nil, fmt.Errorf("pg: leer una fuente: %w", err)
+		}
+		if t, err := http.ParseTime(lm); err == nil {
+			t = t.UTC()
+			e.UltimaPublicacion = &t
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pg: leer las fuentes: %w", err)
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	n, err := s.contar(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].Expediente = n[out[i].Fuente]
+	}
+	return out, nil
+}
+
+// contar devuelve los expedientes de cada fuente sin hacer esperar a la consulta: si hay un recuento guardado lo devuelve al momento y, si tiene
+// más de ttlConteos, lanza uno nuevo en segundo plano (stale-while-revalidate). Solo cuenta en línea la primera vez o si aparece una fuente nueva.
+func (s *Store) contar(ctx context.Context, fs []EstadoFuente) (map[string]int, error) {
+	nombres := make([]string, len(fs))
+	for i, f := range fs {
+		nombres[i] = f.Fuente
+	}
+	c := s.conteos
+	c.mu.Lock()
+	completo := c.n != nil
+	for _, f := range nombres {
+		if _, ok := c.n[f]; !ok {
+			completo = false
+		}
+	}
+	if completo {
+		n := c.n
+		if time.Since(c.en) >= ttlConteos && !c.refrescando {
+			c.refrescando = true
+			go s.recontar(nombres)
+		}
+		c.mu.Unlock()
+		return n, nil
+	}
+	c.mu.Unlock()
+	n, err := s.consultarConteos(ctx, nombres) // en línea y respetando la cancelación de la petición
+	if err != nil {
+		return nil, err
+	}
+	s.guardarConteos(n)
+	return n, nil
+}
+
+func (s *Store) recontar(nombres []string) {
+	ctx, cancel := context.WithTimeout(context.Background(), tiempoRecuento)
+	defer cancel()
+	n, err := s.consultarConteos(ctx, nombres)
+	c := s.conteos
+	c.mu.Lock()
+	c.refrescando = false
+	c.mu.Unlock()
+	if err == nil { // con error se queda el recuento anterior y se reintenta en la siguiente consulta
+		s.guardarConteos(n)
+	}
+}
+
+func (s *Store) guardarConteos(n map[string]int) {
+	c := s.conteos
+	c.mu.Lock()
+	c.n, c.en = n, time.Now()
+	c.mu.Unlock()
+}
+
+func (s *Store) consultarConteos(ctx context.Context, nombres []string) (map[string]int, error) {
+	rows, err := s.pool.Query(ctx, `SELECT f, (SELECT count(*) FROM expedientes e WHERE e.fuente = f) FROM unnest($1::text[]) AS f`, nombres)
+	if err != nil {
+		return nil, fmt.Errorf("pg: contar los expedientes: %w", err)
+	}
+	defer rows.Close()
+	n := make(map[string]int, len(nombres))
+	for rows.Next() {
+		var f string
+		var k int
+		if err := rows.Scan(&f, &k); err != nil {
+			return nil, fmt.Errorf("pg: contar los expedientes: %w", err)
+		}
+		n[f] = k
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("pg: contar los expedientes: %w", err)
+	}
+	return n, nil
 }
 
 // Ping comprueba la base y devuelve lo que ha tardado.

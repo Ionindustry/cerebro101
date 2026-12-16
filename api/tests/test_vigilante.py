@@ -113,6 +113,32 @@ class TestHisteresis(unittest.TestCase):
         self.assertEqual(V.configuracion({})["pasadas_para_avisar"], 2)
 
 
+class TestFuenteSinPublicar(unittest.TestCase):
+    """Diciembre de 2026: el motor consultaba PLACSP sin fallos pero PLACSP llevaba 37 h sin su tanda diaria."""
+    MOTIVO = {"componente": "placsp", "codigo": "fuente_sin_publicar", "severidad": "degradado",
+              "mensaje": "La fuente no publica nada nuevo desde hace 37 horas (publica una vez al día)."}
+
+    def test_se_avisa_y_se_culpa_a_la_plataforma(self):
+        e = {**estado(0.1, "degradado"), "motivos": [self.MOTIVO]}
+        lista = V.problemas(e, 6)
+        self.assertEqual(len(lista), 1)
+        self.assertTrue(lista[0].startswith(V.PREFIJO_FUENTE))
+        self.assertIn("37 horas", lista[0])
+        a, c = V.redactar("problema", lista, AHORA - timedelta(hours=37), AHORA)
+        self.assertIn("la plataforma no publica", a)
+        self.assertNotIn("docker logs", c)
+
+    def test_con_la_ingesta_atascada_se_sigue_mandando_al_ingestor(self):
+        e = {**estado(9, "caido"), "motivos": [self.MOTIVO]}
+        a, c = V.redactar("problema", V.problemas(e, 6), AHORA, AHORA)
+        self.assertIn("atascada", a)
+        self.assertIn("docker logs", c)
+
+    def test_otros_motivos_no_cuentan(self):
+        e = {**estado(1), "motivos": [{"codigo": "frescura_fuera_de_objetivo", "mensaje": "x"}, "basura"]}
+        self.assertEqual(V.problemas(e, 6), [])
+
+
 class TestRedactar(unittest.TestCase):
     def test_textos(self):
         a, c = V.redactar("problema", ["La fuente x lleva 7.0 horas sin ingesta correcta (límite: 6)."], AHORA - timedelta(hours=7), AHORA)

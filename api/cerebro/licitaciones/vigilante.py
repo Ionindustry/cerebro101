@@ -34,6 +34,7 @@ log = logging.getLogger("cerebro.licitaciones.vigilante")
 CLAVE = "motor"
 DEFECTO = {"horas_sin_ingesta": 6, "repetir_cada_horas": 24, "destinatarios": [], "hora_control_hoy": 22, "pasadas_para_avisar": 2, "pasadas_para_recuperar": 2}
 PREFIJO_HOY = "Hoy no ha entrado"
+PREFIJO_FUENTE = "La plataforma no publica"
 
 
 def configuracion(cfg: dict | None = None) -> dict:
@@ -71,6 +72,9 @@ def problemas(estado: dict | None, horas: float, hoy: str | None = None) -> list
             out.append(f"La fuente {nombre} no ha completado ninguna ingesta.")
         elif edad > horas * 3600:
             out.append(f"La fuente {nombre} lleva {edad / 3600:.1f} horas sin ingesta correcta (límite: {horas:g}).")
+    for m in estado.get("motivos") or []:       # el motor consulta bien la fuente, pero la fuente no publica (diciembre de 2026: PLACSP 37 h sin su tanda diaria)
+        if isinstance(m, dict) and m.get("codigo") == "fuente_sin_publicar":
+            out.append(f"{PREFIJO_FUENTE} ({str(m.get('componente') or '?')[:60]}): {str(m.get('mensaje') or '')[:200]}")
     if hoy:
         out.append(hoy)
     if not out and estado.get("estado") == "caido":
@@ -122,10 +126,14 @@ def redactar(aviso: str, lista: list[str], desde: datetime, ahora: datetime, zon
     if aviso == "recuperado":
         return "Licitaciones: el motor vuelve a funcionar", (f"El motor de licitaciones vuelve a traer licitaciones con normalidad ({hora(ahora)}).\n"
                                                            f"Estuvo atascado desde las {hora(desde)}.\n\nMensaje automático del Cerebro.")
-    titulo = "Licitaciones: la ingesta lleva atascada" + (" (recordatorio)" if aviso == "recordatorio" else "")
+    # Si lo único que pasa es que la plataforma no publica (o eso y que hoy no ha entrado nada, su consecuencia), no se manda a mirar los registros del ingestor: no hay nada que arreglar aquí.
+    de_la_fuente = any(p.startswith(PREFIJO_FUENTE) for p in lista) and all(p.startswith((PREFIJO_FUENTE, PREFIJO_HOY)) for p in lista)
+    titulo = ("Licitaciones: la plataforma no publica" if de_la_fuente else "Licitaciones: la ingesta lleva atascada") + (" (recordatorio)" if aviso == "recordatorio" else "")
+    mirar = ("Qué mirar: nada en el servidor; el motor consulta la plataforma y está al día. Cuando la plataforma vuelva a publicar, lo nuevo entrará solo." if de_la_fuente else
+             "Qué mirar: en el servidor, `docker logs licitaciones-ingestor-1 2>&1 | grep '\"level\":\"ERROR\"' | tail -3`.")
     cuerpo = ["La ingesta de licitaciones no está trayendo novedades:", ""] + [f"  - {p}" for p in lista] + [
         "", f"Desde: {hora(desde)}   ·   Ahora: {hora(ahora)}", "",
-        "Qué mirar: en el servidor, `docker logs licitaciones-ingestor-1 2>&1 | grep '\"level\":\"ERROR\"' | tail -3`.",
+        mirar,
         "Mientras siga así, los resúmenes y las alertas no verán licitaciones nuevas.", "", "Mensaje automático del Cerebro."]
     return titulo, "\n".join(cuerpo)
 

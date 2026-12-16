@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 )
@@ -10,6 +11,10 @@ const (
 	frescuraObjetivo = 2 * time.Hour
 	fuenteCaida      = 6 * time.Hour
 	pingLento        = 2 * time.Second
+	// fuenteSinPublicar: cuánto puede pasar sin que la fuente cambie su cabecera antes de avisar. PLACSP regenera su sindicación UNA vez al día, hacia
+	// las 20:15 (también en fin de semana: oct-dic 2026 hay expedientes todos los días), así que su Last-Modified sano llega a ~24 h justo antes de la
+	// tanda siguiente. 30 h = la tanda diaria + 6 h de margen: avisa la misma noche en que falta una tanda, no por un retraso de minutos.
+	fuenteSinPublicar = 30 * time.Hour
 )
 
 type motivo struct {
@@ -27,7 +32,9 @@ type estadoFuente struct {
 	AntiguedadS           *int64     `json:"antiguedad_s"`
 	ObjetivoFrescuraS     int64      `json:"objetivo_frescura_s"`
 	Documentos            int        `json:"expedientes"`
-	AlDia                 bool       `json:"al_dia"` // false: el ingestor se está poniendo al día de días atrasados (tras una parada)
+	AlDia                 bool       `json:"al_dia"`                    // false: el ingestor se está poniendo al día de días atrasados (tras una parada)
+	UltimaPublicacion     *time.Time `json:"ultima_publicacion_fuente"` // último cambio de la cabecera según la fuente; null si no lo dice
+	SinPublicarS          *int64     `json:"sin_publicar_s"`            // segundos desde ultima_publicacion_fuente
 }
 
 type estadoComponente struct {
@@ -51,7 +58,8 @@ func (s *Server) estado(w http.ResponseWriter, r *http.Request) {
 	now := s.Now().UTC()
 	out := map[string]any{
 		"estado": "ok", "calculado_en": now, "alcance": "resumen",
-		"umbrales": map[string]any{"frescura_objetivo_s": int(frescuraObjetivo.Seconds()), "fuente_caida_s": int(fuenteCaida.Seconds())},
+		"umbrales": map[string]any{"frescura_objetivo_s": int(frescuraObjetivo.Seconds()), "fuente_caida_s": int(fuenteCaida.Seconds()),
+			"fuente_sin_publicar_s": int(fuenteSinPublicar.Seconds())},
 	}
 	global := "ok"
 	motivos := []motivo{}
@@ -95,6 +103,19 @@ func (s *Server) estado(w http.ResponseWriter, r *http.Request) {
 				case age > frescuraObjetivo:
 					ef.Estado = "degradado"
 					motivos = append(motivos, motivo{Componente: ef.Fuente, Codigo: "frescura_fuera_de_objetivo", Severidad: "degradado", Mensaje: "La última ingesta supera el objetivo de frescura (2 horas)."})
+				}
+			}
+			if f.UltimaPublicacion != nil {
+				ef.UltimaPublicacion = f.UltimaPublicacion
+				sp := int64(now.Sub(*f.UltimaPublicacion).Seconds())
+				ef.SinPublicarS = &sp
+				// Solo si el motor SÍ está ingiriendo: si no, el motivo es «sin ingesta» y la fecha de la fuente puede ser vieja por eso.
+				if ef.Estado == "ok" && now.Sub(*f.UltimaPublicacion) > fuenteSinPublicar {
+					ef.Estado = "degradado"
+					desde := f.UltimaPublicacion.Format(time.RFC3339)
+					motivos = append(motivos, motivo{Componente: ef.Fuente, Codigo: "fuente_sin_publicar", Severidad: "degradado", Desde: &desde,
+						Mensaje: fmt.Sprintf("La fuente no publica nada nuevo desde hace %d horas (publica una vez al día). El motor la sigue consultando y está al día: el retraso es de la fuente.",
+							sp/3600)})
 				}
 			}
 			global = peor(global, ef.Estado)

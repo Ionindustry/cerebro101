@@ -1822,7 +1822,7 @@ paths:
         codigo:
           type: string
           enum: [fuente_sin_ingesta, frescura_fuera_de_objetivo, errores_parser, componente_no_responde, cluster_amarillo,
-                 cluster_rojo, retraso_consumidor, mensajes_en_dlq, instantanea_antigua]
+                 cluster_rojo, retraso_consumidor, mensajes_en_dlq, instantanea_antigua, fuente_sin_publicar]
         severidad: {type: string, enum: [degradado, caido]}
         mensaje: {type: string, description: 'Apto para mostrar; sin hosts, IP ni errores crudos.'}
         desde: {type: [string, 'null'], format: date-time}
@@ -1842,6 +1842,10 @@ paths:
             inicio: {type: string, format: date-time}
             fin: {type: [string, 'null'], format: date-time}
             resultado: {type: string, enum: [en_curso, correcta, con_errores, fallida]}
+        ultima_publicacion_fuente: {type: [string, 'null'], format: date-time, description: 'Último cambio de la cabecera según la propia fuente (su Last-Modified); null si no lo envía.'}
+        sin_publicar_s:
+          type: [integer, 'null']
+          description: 'Segundos desde ultima_publicacion_fuente. Por encima de umbrales.fuente_sin_publicar_s, y solo si la ingesta está al día, la fuente queda degradada con el motivo fuente_sin_publicar: el retraso es de la fuente, no del motor.'
         retraso_publicacion_p95_s:
           type: [integer, 'null']
           description: p95 en 24 h de publicación oficial → ingesta (indicador de frescura del §11).
@@ -1919,6 +1923,7 @@ paths:
           properties:
             frescura_objetivo_s: {type: integer, default: 7200}
             fuente_caida_s: {type: integer, default: 21600}
+            fuente_sin_publicar_s: {type: integer, default: 108000, description: 'PLACSP regenera su sindicación una vez al día (hacia las 20:15): 30 h = la tanda diaria + 6 h de margen.'}
             errores_parser_tasa: {type: number, default: 0.01}
             retraso_consumidor_s: {type: integer, default: 900}
             retraso_consumidor_mensajes: {type: integer, default: 5000}

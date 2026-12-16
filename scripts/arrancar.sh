@@ -72,6 +72,12 @@ fi
 if [ -f licitaciones/compose.yaml ] && [ -f licitaciones/compose.cerebro.yaml ] && [ "${ARRANCAR_SIN_MOTOR:-0}" != 1 ] && [ -n "$("${MOTOR[@]}" ps -a -q 2>/dev/null)" ]; then
   echo "[$(marca)] Arrancando el motor de licitaciones..."
   "${MOTOR[@]}" --progress quiet up -d --no-build || echo "[$(marca)] AVISO: el motor de licitaciones no arrancó (mira docker compose -f licitaciones/compose.yaml -f licitaciones/compose.cerebro.yaml --env-file .env ps)"
+  # Los servicios del Cerebro que van con el motor están en el perfil «licitaciones» y un `up` a secas NO los levanta: si se paraban (p. ej. el 10/12/2026), seguían parados
+  # para siempre: el antivirus sin renovar firmas (los pliegos quedaban «no analizables») y el consumidor de eventos sin meter nada en el embudo ni en las alertas.
+  if [ -z "${ARRANCAR_SERVICIOS:-}" ]; then
+    docker compose --progress quiet --profile licitaciones up -d --no-build clamav licitaciones-eventos \
+      || echo "[$(marca)] AVISO: no arrancaron el antivirus o el consumidor de eventos (mira docker compose --profile licitaciones ps)"
+  fi
 fi
 
 usa_erp=0; if [ -f erpnext/docker-compose.yml ] && [ "${ARRANCAR_SIN_ERP:-0}" != 1 ] && [ -n "$("${ERP[@]}" ps -a -q 2>/dev/null)" ]; then usa_erp=1; fi
