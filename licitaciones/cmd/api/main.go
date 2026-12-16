@@ -63,7 +63,9 @@ func run() int {
 		fmt.Fprintf(os.Stderr, "api: %v\n", err)
 		return 1
 	}
-	srv, err := api.New(pg.New(pool), token, log)
+	st := pg.New(pool)
+	st.Precalentar(ctx) // cuenta los expedientes ya, en segundo plano: la primera consulta de /ops/status no espera al recuento
+	srv, err := api.New(st, token, log)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "api: %v\n", err)
 		return 2

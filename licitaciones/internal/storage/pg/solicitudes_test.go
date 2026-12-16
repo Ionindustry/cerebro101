@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ionindustry/cerebro101/licitaciones/internal/connectors/fetch"
 	"github.com/ionindustry/cerebro101/licitaciones/internal/ingest"
 )
 
@@ -69,5 +70,26 @@ func TestMarcarAlDiaSeVeEnLasFuentes(t *testing.T) {
 	}
 	if fs, _ := st.Fuentes(ctx); !fs[0].AlDia {
 		t.Fatalf("debe volver a estar al día: %+v", fs)
+	}
+}
+
+func TestFuentesDanLaFechaDePublicacionDeLaFuente(t *testing.T) {
+	_, st := conectar(t)
+	ctx := context.Background()
+	cp := ingest.Checkpoint{LastRun: t0, Validators: fetch.Validators{ETag: `"x"`, LastModified: "Mon, 14 Dec 2026 19:18:32 GMT"}}
+	if err := st.SaveCheckpoint(ctx, "placsp-643", cp); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := st.Fuentes(ctx)
+	want := time.Date(2026, 12, 14, 19, 18, 32, 0, time.UTC)
+	if err != nil || len(fs) != 1 || fs[0].UltimaPublicacion == nil || !fs[0].UltimaPublicacion.Equal(want) || fs[0].Expediente != 0 {
+		t.Fatalf("debe leer el Last-Modified de la fuente: %+v err=%v", fs, err)
+	}
+	cp.Validators.LastModified = "no es una fecha"
+	if err := st.SaveCheckpoint(ctx, "placsp-643", cp); err != nil {
+		t.Fatal(err)
+	}
+	if fs, _ := st.Fuentes(ctx); fs[0].UltimaPublicacion != nil {
+		t.Fatalf("una fecha que no se entiende se ignora: %+v", fs[0])
 	}
 }

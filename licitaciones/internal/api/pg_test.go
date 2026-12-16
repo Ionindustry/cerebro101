@@ -290,7 +290,7 @@ func TestEstadoDelMotorConPuntoDeControl(t *testing.T) {
 			Motivos []motivo       `json:"motivos"`
 		}
 		decode(t, res, &out)
-		if res.StatusCode != 200 || out.Estado != c.want || len(out.Fuentes) != 1 || out.Fuentes[0].Fuente != "placsp" || out.Fuentes[0].Documentos != 7 {
+		if res.StatusCode != 200 || out.Estado != c.want || len(out.Fuentes) != 1 || out.Fuentes[0].Fuente != "placsp" || out.Fuentes[0].Documentos == nil || *out.Fuentes[0].Documentos != 7 {
 			t.Fatalf("edad %s: %d %+v", c.edad, res.StatusCode, out)
 		}
 	}

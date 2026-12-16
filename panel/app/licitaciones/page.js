@@ -25,7 +25,7 @@ function EstadoDelMotor() {
       <ul className="lic-fuentes">
         {(d.fuentes || []).map((f) => (
           <li key={f.fuente}>
-            <strong>{nombreFuente(f.fuente)}</strong> · última ingesta completa {antiguedadTexto(f.antiguedad_s)} · {new Intl.NumberFormat("es-ES").format(f.expedientes ?? 0)} expedientes
+            <strong>{nombreFuente(f.fuente)}</strong> · última ingesta completa {antiguedadTexto(f.antiguedad_s)} · {f.expedientes == null ? "—" : new Intl.NumberFormat("es-ES").format(f.expedientes)} expedientes
           </li>
         ))}
         {(d.fuentes || []).length === 0 && <li className="meta">Todavía no hay fuentes ingeridas.</li>}

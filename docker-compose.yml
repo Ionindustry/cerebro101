@@ -240,7 +240,7 @@ services:
       CLAMD_CONF_MaxScanSize: "400M"
       CLAMD_CONF_AlertEncrypted: "yes"        # un PDF/ZIP cifrado no se puede analizar: se marca, no se da por limpio
       CLAMD_CONF_AlertOLE2Macros: "yes"       # documentos de Office con macros: solo se leerá su texto
-    volumes: ["clamav-firmas:/var/lib/clamav"]         # las firmas (se actualizan solas con freshclam)
+      FRESHCLAM_CHECKS: "12"                  # freshclam busca firmas nuevas cada 2 h (la imagen trae 1 al día; ClamAV publica varias veces al día y pide no pasar de 24)    volumes: ["clamav-firmas:/var/lib/clamav"]         # las firmas (se actualizan solas con freshclam)
     healthcheck: {test: ["CMD", "clamdcheck.sh"], interval: 60s, timeout: 10s, retries: 5, start_period: 180s}
     cap_drop: [ALL]
     cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]      # lo que necesita el arranque de la imagen (prepara las carpetas y baja a su usuario); el resto sigue quitado
